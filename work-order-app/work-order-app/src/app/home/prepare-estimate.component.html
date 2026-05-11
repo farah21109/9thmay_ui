@@ -250,15 +250,19 @@
             <td class="desc-cell">
               <div class="autocomplete-wrapper">
                 <input type="text" [(ngModel)]="currentItem.description"
-                  (input)="onDescriptionInput()" (blur)="closeDropdown()"
+                  (input)="onDescriptionInput()"
                   name="description" class="input-description" placeholder="Type to search..." autocomplete="off" />
                 <span *ngIf="isLoadingSuggestions" class="loading-dots">...</span>
                 <ul class="suggestions-list" *ngIf="showDropdown && suggestions.length > 0">
-                  <li *ngFor="let s of suggestions" (mousedown)="onSelectSuggestion(s)" class="suggestion-item">
-                    <span class="sug-desc">{{ s.description }}</span>
+                  <li *ngFor="let s of suggestions" (mousedown)="onSelectSuggestion(s)"
+                      class="suggestion-item">
+                    <span class="sug-desc" [innerHTML]="highlightMatch(s.description)"></span>
                     <span class="sug-meta">{{ s.unit }} | &#8377;{{ s.rate }}</span>
                   </li>
                 </ul>
+                <div class="sug-hint" *ngIf="showDropdown && suggestions.length > 0">
+                  {{ suggestions.length }} result{{ suggestions.length > 1 ? 's' : '' }} — sorted by relevance
+                </div>
               </div>
             </td>
             <td><input type="number" [(ngModel)]="currentItem.numbers"  (ngModelChange)="onDimensionChange()" name="numbers"  class="input-dim" min="0" /></td>
@@ -269,11 +273,15 @@
             <td><input type="number" [(ngModel)]="currentItem.rate"     (ngModelChange)="onRateChange()"      name="rate"     class="input-dim" min="0" /></td>
             <td><input type="text"   [(ngModel)]="currentItem.unit"     name="unit"     class="input-unit" /></td>
             <td><input type="number" [(ngModel)]="currentItem.amount"   name="amount"   class="input-dim" min="0" /></td>
-            <td>
-              <select [(ngModel)]="currentItem.isMaterial" name="isMaterial" class="select-material">
-                <option value="Yes">Yes</option>
-                <option value="No">No</option>
-              </select>
+            <td class="radio-cell">
+              <label class="radio-label">
+                <input type="radio" [(ngModel)]="currentItem.isMaterial" name="isMaterial" value="Yes" />
+                Yes
+              </label>
+              <label class="radio-label">
+                <input type="radio" [(ngModel)]="currentItem.isMaterial" name="isMaterial" value="No" />
+                No
+              </label>
             </td>
             <td class="center">
               <button class="btn-add" (click)="onAdd()">Add</button>

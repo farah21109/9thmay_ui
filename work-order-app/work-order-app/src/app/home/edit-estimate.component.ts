@@ -102,7 +102,8 @@ export class EditEstimateComponent implements OnInit {
     this.isLoadingList = true;
     this.listError     = '';
     const stage = this.myStage;
-    const url   = `${this.apiBase}/works?stage=${encodeURIComponent(stage)}`;
+    const name  = encodeURIComponent(this.userName);
+    const url   = `${this.apiBase}/works?stage=${encodeURIComponent(stage)}&submittedBy=${name}`;
     this.http.get<any[]>(url).subscribe({
       next: (works) => {
         this.worksList     = works;

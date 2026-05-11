@@ -19,8 +19,10 @@ export class WorkItemService {
   constructor(private http: HttpClient) {}
 
   searchItems(query: string): Observable<WorkItemSuggestion[]> {
-    if (!query || query.trim().length < 2) return of([]);
-    const params = new HttpParams().set('q', query.trim());
+    // Don't trim — keep spaces so multi-word queries work
+    // Minimum: at least 1 non-space character
+    if (!query || query.replace(/\s/g, '').length < 1) return of([]);
+    const params = new HttpParams().set('q', query);
     return this.http
       .get<WorkItemSuggestion[]>(`${this.baseUrl}/items/search`, { params })
       .pipe(catchError(() => of([])));

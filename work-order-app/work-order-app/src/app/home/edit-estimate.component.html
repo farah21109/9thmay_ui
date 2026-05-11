@@ -41,10 +41,22 @@
           <tr *ngFor="let w of worksList" class="works-list-row">
             <td class="td-workid">{{ w.work_id }}</td>
             <td>{{ w.name_of_work }}</td>
-            <td>{{ w.circle  || '—' }}</td>
-            <td>{{ w.division|| '—' }}</td>
-            <td>{{ w.ward    || '—' }}</td>
-            <td><span class="status-badge">{{ w.status }}</span></td>
+            <td>{{ w.circle   || '—' }}</td>
+            <td>{{ w.division || '—' }}</td>
+            <td>{{ w.ward     || '—' }}</td>
+            <td>
+              <span class="status-badge"
+                    [class.badge-submitted]="w.display_status === 'submitted'"
+                    [class.badge-inprogress]="w.display_status === 'in_progress'">
+                {{ w.display_status === 'submitted' ? 'Submitted' : 'In Progress' }}
+              </span>
+              <div class="submitted-by-info" *ngIf="w.display_status === 'submitted' && w.submitted_at">
+                Submitted · {{ w.submitted_at | date:'dd/MM/yy HH:mm' }}
+              </div>
+              <div class="submitted-by-info" *ngIf="w.display_status === 'in_progress' && w.last_submitted_by">
+                From {{ w.last_submitted_by }} · {{ w.submitted_at | date:'dd/MM/yy HH:mm' }}
+              </div>
+            </td>
             <td>
               <button class="btn-open-work" (click)="selectWork(w)">Open &#8594;</button>
             </td>
@@ -185,11 +197,15 @@
               <td><input type="number" [(ngModel)]="currentItem.rate"     (ngModelChange)="onRateChange()"      name="rate"     class="input-dim" min="0" /></td>
               <td><input type="text"   [(ngModel)]="currentItem.unit"     name="unit"     class="input-unit" /></td>
               <td><input type="number" [(ngModel)]="currentItem.amount"   name="amount"   class="input-dim" min="0" /></td>
-              <td>
-                <select [(ngModel)]="currentItem.isMaterial" name="isMaterial" class="select-material">
-                  <option value="Yes">Yes</option>
-                  <option value="No">No</option>
-                </select>
+              <td class="radio-cell">
+                <label class="radio-label">
+                  <input type="radio" [(ngModel)]="currentItem.isMaterial" name="isMaterial" value="Yes" />
+                  Yes
+                </label>
+                <label class="radio-label">
+                  <input type="radio" [(ngModel)]="currentItem.isMaterial" name="isMaterial" value="No" />
+                  No
+                </label>
               </td>
               <td class="center">
                 <button class="btn-add" (click)="onAdd()">Add</button>

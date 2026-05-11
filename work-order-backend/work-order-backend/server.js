@@ -20,27 +20,56 @@ async function generateWorkId(client) {
 
 // ── GET /api/items/search?q=<query> ──────────────────────────────
 app.get('/api/items/search', async (req, res) => {
-  const query = (req.query.q || '').trim();
-  if (!query) return res.json([]);
+  const raw = (req.query.q || '');
+  const words = raw.toLowerCase().split(' ').map(w => w.trim()).filter(w => w.length > 0);
+  if (words.length === 0) return res.json([]);
+
   try {
+    // Simple approach: build one query that checks each word independently
+    // Each word checked with LIKE against raw description AND cleaned description
+    // WHERE = OR of all words (any match shows result)
+    // Score = sum of matching words (for ranking)
+
+    let paramIndex = 1;
+    const params = [];
+    const scoreParts = [];
+    const whereParts = [];
+
+    for (const word of words) {
+      // clean version: remove all non-alphanumeric chars
+      const clean = word.replace(/[^a-z0-9]/g, '');
+      const likeWord  = '%' + word  + '%';
+      const likeClean = '%' + clean + '%';
+
+      params.push(likeWord);   const pi1 = paramIndex++;
+      params.push(likeClean);  const pi2 = paramIndex++;
+
+      // Match if: raw desc has word OR cleaned desc has cleaned word
+      const matchExpr = `(LOWER(item_description) LIKE $${pi1} OR LOWER(REGEXP_REPLACE(item_description,'[^a-zA-Z0-9]','','g')) LIKE $${pi2})`;
+
+      scoreParts.push(`CASE WHEN ${matchExpr} THEN 1 ELSE 0 END`);
+      whereParts.push(matchExpr);
+    }
+
+    // AND: every typed word must be found somewhere in the description
+    // This means only truly matching items appear — no partial junk
     const sql = `
-      SELECT
-        sl_no            AS id,
-        item_description AS description,
-        unit,
-        rate
+      SELECT sl_no AS id, item_description AS description, unit, rate,
+             (${scoreParts.join(' + ')}) AS score
       FROM finished
-      WHERE LOWER(item_description) LIKE LOWER($1)
-      ORDER BY
-        CASE WHEN LOWER(item_description) LIKE LOWER($2) THEN 0 ELSE 1 END,
-        item_description
-      LIMIT 20
+      WHERE ${whereParts.join(' AND ')}
+      ORDER BY item_description
+      LIMIT 30
     `;
-    const result = await pool.query(sql, [`%${query}%`, `${query}%`]);
-    res.json(result.rows);
+
+    const result = await pool.query(sql, params);
+    res.json(result.rows.map(r => ({
+      id: r.id, description: r.description,
+      unit: r.unit, rate: r.rate, score: Number(r.score)
+    })));
   } catch (err) {
     console.error('Search error:', err.message);
-    res.status(500).json({ error: 'Database error', detail: err.message });
+    res.status(500).json({ error: 'Search failed', detail: err.message });
   }
 });
 
@@ -157,12 +186,25 @@ app.post('/api/save-work-order', async (req, res) => {
 app.post('/api/save-abstract', async (req, res) => {
   const { workId, nameOfWork, materialTotal, civilWorksTotal, gstRate, gstAmount, lsAmount, grandTotal, editedBy } = req.body;
   try {
+    // Upsert: if abstract for this work_id exists, update it; otherwise insert
+    // This ensures LS changes are always persisted without duplicates
     await pool.query(
       `INSERT INTO abstracts
          (work_id, name_of_work, material_total, civil_works_total,
           gst_rate, gst_amount, ls_amount, grand_total, edited_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [workId, nameOfWork, materialTotal, civilWorksTotal, gstRate, gstAmount, lsAmount || 0, grandTotal, editedBy || '']
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (work_id)
+       DO UPDATE SET
+         name_of_work      = EXCLUDED.name_of_work,
+         material_total    = EXCLUDED.material_total,
+         civil_works_total = EXCLUDED.civil_works_total,
+         gst_rate          = EXCLUDED.gst_rate,
+         gst_amount        = EXCLUDED.gst_amount,
+         ls_amount         = EXCLUDED.ls_amount,
+         grand_total       = EXCLUDED.grand_total,
+         edited_by         = EXCLUDED.edited_by`,
+      [workId || '', nameOfWork, materialTotal, civilWorksTotal,
+       gstRate, gstAmount, lsAmount || 0, grandTotal, editedBy || '']
     );
     res.json({ success: true });
   } catch (err) {
@@ -235,6 +277,25 @@ function canViewWork(userDesignation, workCurrentStage) {
   const stageIdx = HIERARCHY.indexOf(workCurrentStage);
   return userIdx <= stageIdx; // can view if work is at or above their level
 }
+
+// ── GET /api/debug/works ── (temporary debug endpoint)
+app.get('/api/debug/works', async (req, res) => {
+  try {
+    const r = await pool.query(
+      `SELECT DISTINCT ON (work_id) work_id, name_of_work, current_stage, status, submitted_by, created_at
+       FROM work_order_items ORDER BY work_id, created_at DESC`
+    );
+    res.json(r.rows);
+  } catch(e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── GET /api/debug/submissions ── (temporary debug endpoint)
+app.get('/api/debug/submissions', async (req, res) => {
+  try {
+    const r = await pool.query(`SELECT * FROM work_submissions ORDER BY submitted_at DESC LIMIT 20`);
+    res.json(r.rows);
+  } catch(e) { res.status(500).json({ error: e.message }); }
+});
 
 // ── GET /api/works/check?workId=<id>&designation=<des> ──────────
 // Hierarchy (bottom to top): Manager -> DGM -> GM -> CGM -> Director
@@ -354,39 +415,82 @@ function getDesignationStage(designation) {
   return map[designation] || null;
 }
 
-// ── GET /api/works?stage=Manager ─────────────────────────────────
-// Returns all unique work_ids at a given stage with their details
+// ── GET /api/works?stage=DGM&submittedBy=Rajesh ──────────────────
+// Returns two sets merged:
+//   1. Works currently AT this stage (in_progress) — user needs to review
+//   2. Works this user already submitted further (submitted) — for their record
 app.get('/api/works', async (req, res) => {
-  const { stage, ward } = req.query;
+  const { stage, submittedBy } = req.query;
   if (!stage) return res.status(400).json({ error: 'stage is required' });
 
   try {
-    let sql, params;
-    if (stage === 'Manager' && ward) {
-      // Manager sees only their ward works in draft/their stage
-      sql = `
-        SELECT DISTINCT ON (work_id)
-          work_id, name_of_work, division, circle, ward,
-          current_stage, status, edited_by, created_at
-        FROM work_order_items
-        WHERE current_stage = $1 AND ward = $2
-        ORDER BY work_id, created_at DESC
-      `;
-      params = [stage, ward];
-    } else {
-      // Higher designations see all works at their stage
-      sql = `
-        SELECT DISTINCT ON (work_id)
-          work_id, name_of_work, division, circle, ward,
-          current_stage, status, edited_by, created_at
-        FROM work_order_items
-        WHERE current_stage = $1
-        ORDER BY work_id, created_at DESC
-      `;
-      params = [stage];
+    // Set 1: works waiting at this stage → display_status = 'in_progress'
+    const inProgressSql = `
+      SELECT DISTINCT ON (w.work_id)
+        w.work_id, w.name_of_work, w.division, w.circle, w.ward,
+        w.current_stage, w.created_at,
+        s.submitted_at, s.from_stage, s.to_stage, s.submitted_by AS last_submitted_by,
+        'in_progress' AS display_status
+      FROM work_order_items w
+      LEFT JOIN (
+        SELECT DISTINCT ON (work_id) work_id, submitted_at, from_stage, to_stage, submitted_by
+        FROM work_submissions ORDER BY work_id, submitted_at DESC
+      ) s ON s.work_id = w.work_id
+      WHERE w.current_stage = $1
+      ORDER BY w.work_id, w.created_at DESC
+    `;
+
+    // Set 2: works this user submitted (moved past their stage) → display_status = 'submitted'
+    // These are works where this user appears in work_submissions as submitted_by
+    // and current_stage is now BEYOND this stage
+    const submittedSql = `
+      SELECT DISTINCT ON (w.work_id)
+        w.work_id, w.name_of_work, w.division, w.circle, w.ward,
+        w.current_stage, w.created_at,
+        s.submitted_at, s.from_stage, s.to_stage, s.submitted_by AS last_submitted_by,
+        'submitted' AS display_status
+      FROM work_order_items w
+      INNER JOIN (
+        SELECT DISTINCT ON (work_id) work_id, submitted_at, from_stage, to_stage, submitted_by
+        FROM work_submissions
+        WHERE submitted_by = $1
+        ORDER BY work_id, submitted_at DESC
+      ) s ON s.work_id = w.work_id
+      WHERE w.current_stage <> $2
+      ORDER BY w.work_id, w.created_at DESC
+    `;
+
+    const [inProgressResult, submittedResult] = await Promise.all([
+      pool.query(inProgressSql, [stage]),
+      submittedBy
+        ? pool.query(submittedSql, [submittedBy, stage])
+        : Promise.resolve({ rows: [] })
+    ]);
+
+    // Merge — if a work_id appears in both, keep in_progress version
+    const seen = new Set();
+    const combined = [];
+
+    for (const row of inProgressResult.rows) {
+      seen.add(row.work_id);
+      combined.push(row);
     }
-    const result = await pool.query(sql, params);
-    res.json(result.rows);
+    for (const row of submittedResult.rows) {
+      if (!seen.has(row.work_id)) {
+        seen.add(row.work_id);
+        combined.push(row);
+      }
+    }
+
+    // Sort: in_progress first, then submitted; within each group by created_at desc
+    combined.sort((a, b) => {
+      if (a.display_status === b.display_status) {
+        return new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+      }
+      return a.display_status === 'in_progress' ? -1 : 1;
+    });
+
+    res.json(combined);
   } catch (err) {
     console.error('Fetch works error:', err.message);
     res.status(500).json({ error: 'Database error', detail: err.message });
@@ -547,13 +651,16 @@ app.post('/api/works/:workId/submit', async (req, res) => {
   try {
     await client.query('BEGIN');
 
+    console.log(`[SUBMIT] workId=${workId} designation=${designation} currentStage=${currentStage} nextStage=${nextStage}`);
+
     // Update work_order_items to next stage
-    await client.query(
+    const updateResult = await client.query(
       `UPDATE work_order_items
        SET current_stage = $1, status = 'submitted', submitted_by = $2
        WHERE work_id = $3`,
       [nextStage, submittedBy, workId]
     );
+    console.log(`[SUBMIT] rows updated: ${updateResult.rowCount}`);
 
     // Update abstract to next stage
     await client.query(

@@ -1,4 +1,4 @@
-import { Component, OnInit } from '@angular/core';
+import { Component, OnInit, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { HttpClientModule, HttpClient } from '@angular/common/http';
@@ -235,16 +235,44 @@ export class PrepareEstimateComponent implements OnInit {
 
   // ── Autocomplete ──────────────────────────────────────────────
   onDescriptionInput(): void {
-    const val = (this.currentItem.description || '').trim();
+    // Use raw value (with spaces) so multi-word search works
+    const raw = (this.currentItem.description || '');
+    const trimmed = raw.trim();
     if (this.searchTimer) clearTimeout(this.searchTimer);
-    if (val.length < 2) { this.suggestions = []; this.showDropdown = false; return; }
+    // Need at least 1 real character (ignore pure spaces)
+    if (trimmed.length < 1) { this.suggestions = []; this.showDropdown = false; return; }
+    // Keep dropdown open while typing — don't close it here
     this.searchTimer = setTimeout(() => {
       this.isLoadingSuggestions = true;
-      this.workItemService.searchItems(val).subscribe({
-        next: (results) => { this.suggestions = results; this.showDropdown = results.length > 0; this.isLoadingSuggestions = false; },
+      // Send raw value so "dewatering t" sends both words to backend
+      this.workItemService.searchItems(raw).subscribe({
+        next: (results) => {
+          this.suggestions  = results;
+          this.showDropdown = results.length > 0;
+          this.isLoadingSuggestions = false;
+        },
         error: () => { this.suggestions = []; this.showDropdown = false; this.isLoadingSuggestions = false; }
       });
     }, 300);
+  }
+
+  // How many words has the user typed in the description box
+  typedWordCount(): number {
+    return (this.currentItem.description || '').trim().split(/\s+/).filter((w: string) => w.length > 0).length;
+  }
+
+  // Highlight each typed word in the suggestion text
+  highlightMatch(text: string): string {
+    if (!text) return '';
+    const words = (this.currentItem.description || '').trim().split(/\s+/).filter(Boolean);
+    // escape special regex chars
+    if (words.length === 0) return text;
+    let result = text;
+    words.forEach((word: string) => {
+      const regex = new RegExp(`(${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+      result = result.replace(regex, '<mark>$1</mark>');
+    });
+    return result;
   }
 
   onSelectSuggestion(item: WorkItemSuggestion): void {
@@ -255,7 +283,16 @@ export class PrepareEstimateComponent implements OnInit {
     this.suggestions = []; this.showDropdown = false;
   }
 
-  closeDropdown(): void { setTimeout(() => { this.showDropdown = false; }, 250); }
+  // Close dropdown only when clicking outside the suggestion area
+  @HostListener('document:click', ['$event'])
+  onDocumentClick(event: MouseEvent): void {
+    const target = event.target as HTMLElement;
+    // Keep open if click is inside the description cell or suggestions list
+    if (target.closest('.desc-cell') || target.closest('.suggestions-list')) return;
+    this.showDropdown = false;
+  }
+
+  closeDropdown(): void { this.showDropdown = false; }
 
   // ── Row calculations ──────────────────────────────────────────
   onDimensionChange(): void {
@@ -290,6 +327,20 @@ export class PrepareEstimateComponent implements OnInit {
 
     // If new work (no existingWorkId), save it first then submit
     const doSubmit = (workId: string) => {
+      // Save abstract to DB before submitting (captures current totals + LS)
+      const abstractPayload = {
+        workId:          workId,
+        nameOfWork:      this.nameOfWork,
+        materialTotal:   this.savedItems.filter((i:any) => i.isMaterial === 'Yes').reduce((s:number,i:any) => s + Number(i.amount), 0),
+        civilWorksTotal: this.savedItems.filter((i:any) => i.isMaterial === 'No').reduce((s:number,i:any) => s + Number(i.amount), 0),
+        gstRate:         this.selectedGstRate,
+        gstAmount:       this.totals.gst,
+        lsAmount:        0,   // LS is set in abstract page; preserve existing if already saved
+        grandTotal:      this.totals.grandTotal,
+        editedBy:        this.userName
+      };
+      this.http.post<any>(`${this.apiBase}/save-abstract`, abstractPayload).subscribe();
+
       this.http.post<any>(`${this.apiBase}/works/${workId}/submit`, {
         submittedBy:  this.userName,
         designation:  this.userDesignation,
@@ -387,21 +438,52 @@ export class PrepareEstimateComponent implements OnInit {
   }
 
   onGenerateSheet(): void {
+    if (!this.nameOfWork.trim()) { alert('Please enter a work name first.'); return; }
     if (this.savedItems.length === 0) { alert('Please add at least one item.'); return; }
-    this.stateService.setState({
-      nameOfWork:  this.nameOfWork,
-      division:    this.selectedDivision,
-      circle:      this.selectedCircle,
-      ward:        this.selectedWard,
-      savedItems:  this.savedItems,
-      gstRate:     this.selectedGstRate,
-      gstAmount:   this.totals.gst,
-      grandTotal:  this.totals.grandTotal,
-      workId:      this.existingWorkId,
-      viewOnly:    false,
-      canEdit:     true
-    });
-    this.router.navigate(['/abstract']);
+
+    const navigateToAbstract = (workId: string) => {
+      this.stateService.setState({
+        nameOfWork:  this.nameOfWork,
+        division:    this.selectedDivision,
+        circle:      this.selectedCircle,
+        ward:        this.selectedWard,
+        savedItems:  this.savedItems,
+        gstRate:     this.selectedGstRate,
+        gstAmount:   this.totals.gst,
+        grandTotal:  this.totals.grandTotal,
+        workId:      workId,
+        viewOnly:    false,
+        canEdit:     true
+      });
+      this.router.navigate(['/abstract']);
+    };
+
+    if (this.existingWorkId) {
+      // Work already saved — go straight to abstract
+      navigateToAbstract(this.existingWorkId);
+    } else {
+      // Save work first to get a workId, then open abstract
+      const payload = {
+        nameOfWork:  this.nameOfWork,
+        division:    this.selectedDivision,
+        circle:      this.selectedCircle,
+        ward:        this.selectedWard,
+        gstRate:     this.selectedGstRate,
+        gstAmount:   this.totals.gst,
+        grandTotal:  this.totals.grandTotal,
+        submittedBy: this.userName,
+        designation: this.userDesignation,
+        items:       this.savedItems
+      };
+      this.http.post<any>(`${this.apiBase}/works/save`, payload).subscribe({
+        next: (res) => {
+          this.existingWorkId = res.work_id;
+          this.saveDraft();
+          navigateToAbstract(res.work_id);
+        },
+        error: () => { alert('Could not save work. Please try again.'); }
+      });
+    }
   }
 
   goBack(): void { this.router.navigate(['/home']); }

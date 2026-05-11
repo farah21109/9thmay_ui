@@ -57,12 +57,11 @@ export class AbstractComponent implements OnInit {
 
   onLogout(): void { this.auth.logout(); this.router.navigate(['/login']); }
 
+  private get draftKey() { return `abstract_draft_${this.workId || this.nameOfWork}`; }
+
   ngOnInit(): void {
     const state = this.stateService.getState();
-    if (!state) {
-      this.router.navigate(['/']);
-      return;
-    }
+    if (!state) { this.router.navigate(['/']); return; }
 
     this.nameOfWork = state.nameOfWork;
     this.division   = state.division;
@@ -71,8 +70,6 @@ export class AbstractComponent implements OnInit {
     this.savedItems = state.savedItems;
     this.gstRate    = state.gstRate;
     this.gstAmount  = state.gstAmount;
-
-    // Workflow flags
     this.workId          = state.workId   || '';
     this.viewOnly        = state.viewOnly  || false;
     this.canEditAbstract = state.canEdit  !== false;
@@ -82,11 +79,47 @@ export class AbstractComponent implements OnInit {
     this.materialTotal   = parseFloat(this.materialItems.reduce((s: number, i: any) => s + i.amount, 0).toFixed(2));
     this.civilWorksTotal = parseFloat(this.civilWorksItems.reduce((s: number, i: any) => s + i.amount, 0).toFixed(2));
 
+    // Restore LS from localStorage if available
+    this.restoreDraft();
     this.recalcGrandTotal();
+
+    // If work already has an abstract in DB, load the LS from it
+    if (this.workId) { this.loadExistingAbstract(); }
+  }
+
+  // ── Load existing abstract from DB (restores LS) ─────────────
+  loadExistingAbstract(): void {
+    this.http.get<any>(`${this.apiBase}/works/${this.workId}/abstract`).subscribe({
+      next: (data) => {
+        if (data && data.ls_amount != null) {
+          this.lsAmount = Number(data.ls_amount) || 0;
+          this.recalcGrandTotal();
+        }
+      },
+      error: () => {} // no abstract yet — that's fine
+    });
+  }
+
+  // ── localStorage draft for LS ─────────────────────────────────
+  saveDraft(): void {
+    try { localStorage.setItem(this.draftKey, JSON.stringify({ lsAmount: this.lsAmount })); } catch(e) {}
+  }
+
+  restoreDraft(): void {
+    try {
+      const raw = localStorage.getItem(this.draftKey);
+      if (raw) { const d = JSON.parse(raw); this.lsAmount = d.lsAmount || 0; }
+    } catch(e) {}
+  }
+
+  clearDraft(): void {
+    try { localStorage.removeItem(this.draftKey); } catch(e) {}
   }
 
   onLsChange(): void {
     this.recalcGrandTotal();
+    this.saveDraft();       // auto-save LS to localStorage instantly
+    this.saveAbstractToDB(); // also persist to DB silently
   }
 
   recalcGrandTotal(): void {
@@ -95,57 +128,28 @@ export class AbstractComponent implements OnInit {
     );
   }
 
-  goBack(): void {
-    this.router.navigate(['/home']);
-  }
+  // ── Save abstract to DB silently (called on LS change & on submit) ──
+  saveAbstractToDB(onDone?: () => void): void {
+    if (!this.workId && !this.nameOfWork) return;
 
-  onSave(): void {
-    this.isSaving    = true;
-    this.saveError   = '';
-    this.saveSuccess = false;
-    this.generatedWorkId = '';
-
-    const workOrderPayload = {
-      nameOfWork: this.nameOfWork,
-      division:   this.division,
-      circle:     this.circle,
-      ward:       this.ward,
-      items:      this.savedItems,
-      savedBy:    this.editedBy
+    const payload = {
+      workId:          this.workId,
+      nameOfWork:      this.nameOfWork,
+      materialTotal:   this.materialTotal,
+      civilWorksTotal: this.civilWorksTotal,
+      gstRate:         this.gstRate,
+      gstAmount:       this.gstAmount,
+      lsAmount:        this.lsAmount || 0,
+      grandTotal:      this.grandTotal,
+      editedBy:        this.userName
     };
 
-    this.http.post<any>(`${this.apiBase}/save-work-order`, workOrderPayload).subscribe({
-      next: (response) => {
-        const workId = response.workId;
-        this.generatedWorkId = workId;
-
-        const abstractPayload = {
-          workId:          workId,
-          nameOfWork:      this.nameOfWork,
-          materialTotal:   this.materialTotal,
-          civilWorksTotal: this.civilWorksTotal,
-          gstRate:         this.gstRate,
-          gstAmount:       this.gstAmount,
-          lsAmount:        this.lsAmount || 0,
-          grandTotal:      this.grandTotal,
-          editedBy:        this.editedBy || ''
-        };
-
-        this.http.post<any>(`${this.apiBase}/save-abstract`, abstractPayload).subscribe({
-          next: () => {
-            this.isSaving    = false;
-            this.saveSuccess = true;
-          },
-          error: (err) => {
-            this.isSaving  = false;
-            this.saveError = 'Abstract save failed: ' + (err?.error?.detail || err.message);
-          }
-        });
-      },
-      error: (err) => {
-        this.isSaving  = false;
-        this.saveError = 'Work order save failed: ' + (err?.error?.detail || err.message);
-      }
+    // Use upsert endpoint — insert or update if work_id already exists
+    this.http.post<any>(`${this.apiBase}/save-abstract`, payload).subscribe({
+      next: () => { if (onDone) onDone(); },
+      error: () => { if (onDone) onDone(); }
     });
   }
+
+  goBack(): void { this.router.navigate(['/home']); }
 }
